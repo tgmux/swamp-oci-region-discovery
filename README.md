@@ -129,7 +129,7 @@ Address lookups don't decide activity. If they fail (other than not found) after
 the region's search succeeded, the region keeps its counts and `active` flag,
 gets an `addressError`, and is left out of `publicIps.regions`.
 
-Throttling and server errors are retried up to six times with a short backoff,
+Throttling and server errors are retried up to five times with a short backoff,
 and not at all once a call is cancelled or timed out. The OCI SDK prints a line
 to stderr for each retry and each error it won't retry (`Request failed …`,
 `Request cannot be retried …`); those are its own, not the scan's.

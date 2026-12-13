@@ -54,9 +54,10 @@ class FakeOci implements Connection {
   api(region: string, signal: AbortSignal): OciApi {
     this.opened.push(region);
     const call = async (method: string, arg: unknown) => {
-      // Like the real connection: nothing starts once the signal has aborted.
-      if (signal.aborted) throw signal.reason;
+      // Recorded even when refused, so a test sees every call the scan tried
+      // to make; like the real connection, none starts once aborted.
       this.calls.push({ region, method, arg });
+      if (signal.aborted) throw signal.reason;
       const handler = this.handlers[`${region}:${method}`] ??
         this.handlers[`*:${method}`];
       if (!handler) throw new Error(`Unexpected call: ${region} ${method}`);

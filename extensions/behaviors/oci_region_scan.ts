@@ -158,7 +158,7 @@ const PublicIpsSchema = z.object({
   ipv6Count: z.number(),
   addresses: z.array(PublicAddressSchema),
   unresolved: z.array(UnresolvedSchema).describe(
-    "Addresses the search found but that could not be read: deleted since the search index saw them, or the credentials may not read them.",
+    "Public IPs and IPv6 addresses the search found, and private IPs they are assigned to, that came back not found when looked up: deleted since, or not readable with these credentials.",
   ),
   scannedAt: z.string(),
 });
