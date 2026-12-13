@@ -20,6 +20,7 @@
  * @module
  */
 import { z } from "npm:zod@4";
+import process from "node:process";
 import * as common from "npm:oci-common@2.149.0";
 import * as identity from "npm:oci-identity@2.149.0";
 import * as resourcesearch from "npm:oci-resourcesearch@2.149.0";
@@ -48,7 +49,7 @@ const GlobalArgsSchema = z.object({
     "Profile in the config file. Default DEFAULT.",
   ),
   homeRegion: z.string().optional().describe(
-    "Region for the tenancy-level calls (ListRegions, ListRegionSubscriptions); any subscribed region works. Defaults to the config file profile's region; required with key arguments.",
+    "Region for the tenancy-level calls (ListRegions, ListRegionSubscriptions); any subscribed region works. Defaults to the config file profile's region; required with key arguments, or with a profile that has none.",
   ),
   label: z.string().optional().describe(
     "Free-form tenancy label recorded with the results, e.g. the profile name.",
@@ -81,7 +82,7 @@ const RegionSchema = z.object({
   enabled: z.boolean().describe("Subscribed and ready."),
   skipped: z.boolean(),
   active: z.boolean().nullable().describe(
-    "Whether the region has network resources; null when the probe errored.",
+    "Whether the region has network resources; null when the probe errored, false when it was not probed (not subscribed, or skipped).",
   ),
   lastKnownActive: z.boolean().nullable().describe(
     "active from the most recent successful probe of this region (this one if it succeeded); null if it has never been probed successfully.",
@@ -89,13 +90,16 @@ const RegionSchema = z.object({
   vcns: z.number().nullable(),
   vnics: z.number().nullable(),
   publicVnics: z.number().nullable().describe(
-    "VNICs carrying at least one public IPv4 address.",
+    "VNICs carrying at least one public IPv4 address; null when the addresses couldn't be read.",
   ),
   publicIps: z.number().nullable().describe(
     "Public IPv4 addresses, ephemeral and reserved, assigned or not.",
   ),
   ipv6Addresses: z.number().nullable(),
   error: z.string().nullable(),
+  addressError: z.string().nullable().describe(
+    "Why the region's addresses could not be looked up. The counts and active flag still stand; publicVnics is null and the region is left out of publicIps.",
+  ),
   scannedAt: z.string(),
 });
 
@@ -141,7 +145,14 @@ const PublicIpsSchema = z.object({
   tenancyId: z.string(),
   label: z.string().nullable(),
   regions: z.array(z.string()).describe(
-    "Regions probed successfully; addresses cover exactly these.",
+    "Regions whose addresses were all read; addresses cover exactly these.",
+  ),
+  erroredRegions: z.array(z.object({ region: z.string(), error: z.string() }))
+    .describe(
+      "Regions probed successfully whose addresses could not be read.",
+    ),
+  complete: z.boolean().describe(
+    "True when the addresses of every probed region were read.",
   ),
   ipv4Count: z.number(),
   ipv6Count: z.number(),
@@ -279,10 +290,7 @@ function authFrom(g: GlobalArgs): {
   if (!explicit) {
     let provider: common.ConfigFileAuthenticationDetailsProvider;
     try {
-      provider = new common.ConfigFileAuthenticationDetailsProvider(
-        g.configFile,
-        g.profile,
-      );
+      provider = configFileProvider(g);
     } catch (e) {
       throw new Error(
         `Could not read the OCI config file ${
@@ -331,9 +339,64 @@ function authFrom(g: GlobalArgs): {
   };
 }
 
-/** Settle with `p`, or reject as soon as `signal` aborts. */
-function abortable<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
+/**
+ * The config file provider. The SDK refuses a profile without a region unless
+ * OCI_REGION is set, so homeRegion is lent to it for the construction, which
+ * is synchronous: nothing else can see the variable meanwhile.
+ */
+function configFileProvider(
+  g: GlobalArgs,
+): common.ConfigFileAuthenticationDetailsProvider {
+  const build = () =>
+    new common.ConfigFileAuthenticationDetailsProvider(g.configFile, g.profile);
+  const region = g.homeRegion?.trim().toLowerCase();
+  if (!region || process.env.OCI_REGION !== undefined) return build();
+  process.env.OCI_REGION = region;
+  try {
+    return build();
+  } finally {
+    delete process.env.OCI_REGION;
+  }
+}
+
+/** Attempts per call, the first included, for throttling and server errors. */
+const RETRY_ATTEMPTS = 6;
+
+/** Longest wait between attempts, in seconds. */
+const MAX_RETRY_DELAY = 8;
+
+/**
+ * The SDK's retry rules (429, 5xx, 409 IncorrectState, network errors) with a
+ * short backoff that gives up at once when `signal` aborts. Without it the
+ * SDK keeps retrying an abandoned call for about a minute and a half, and
+ * doesn't retry the networking GETs at all.
+ */
+function retryConfiguration(signal: AbortSignal): common.RetryConfiguration {
+  const defaults = common.OciSdkDefaultRetryConfiguration;
+  return {
+    retryCondition: (e) => !signal.aborted && defaults.retryCondition(e),
+    terminationStrategy: {
+      shouldTerminate: (c) =>
+        signal.aborted || c.attemptCount >= RETRY_ATTEMPTS - 1,
+    },
+    delayStrategy: {
+      delay: (c) =>
+        Math.min(2 ** c.attemptCount, MAX_RETRY_DELAY) + Math.random(),
+    },
+    backupBinaryBody: false,
+  };
+}
+
+/**
+ * Start `start` unless `signal` has aborted, and settle with it or reject as
+ * soon as `signal` aborts, whichever comes first.
+ */
+function abortable<T>(
+  start: () => Promise<T>,
+  signal: AbortSignal,
+): Promise<T> {
   if (signal.aborted) return Promise.reject(signal.reason);
+  const p = start();
   return new Promise<T>((resolve, reject) => {
     const onAbort = () => reject(signal.reason);
     signal.addEventListener("abort", onAbort, { once: true });
@@ -350,15 +413,20 @@ function abortable<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
-function sdkConnection(g: GlobalArgs): Connection {
+/** The real SDK, authenticated from the behavior's arguments. */
+export function sdkConnection(g: GlobalArgs): Connection {
   const auth = authFrom(g);
   const params = { authenticationDetailsProvider: auth.provider };
   return {
     tenancyId: auth.tenancyId,
     region: auth.region,
     api(region, signal) {
-      // The signal also goes to fetch, so an abandoned call is cancelled.
-      const config = { httpOptions: { signal } };
+      // The signal also goes to fetch, so an abandoned call is cancelled,
+      // and to the retry rules, so it isn't retried either.
+      const config = {
+        httpOptions: { signal },
+        retryConfiguration: retryConfiguration(signal),
+      };
       let idc: identity.IdentityClient | undefined;
       let rsc: resourcesearch.ResourceSearchClient | undefined;
       let vnc: core.VirtualNetworkClient | undefined;
@@ -383,7 +451,7 @@ function sdkConnection(g: GlobalArgs): Connection {
         }
         return vnc;
       };
-      const run = <T>(p: () => Promise<T>) => abortable(p(), signal);
+      const run = <T>(p: () => Promise<T>) => abortable(p, signal);
       return {
         listRegions: () => run(async () => (await id().listRegions({})).items),
         listRegionSubscriptions: (tenancyId) =>
@@ -474,7 +542,10 @@ async function searchAll(api: OciApi, query: string): Promise<SearchItem[]> {
   return items;
 }
 
-/** Run `fn` over `items` with at most `limit` in flight. */
+/**
+ * Run `fn` over `items` with at most `limit` in flight. Once one call fails no
+ * new item is started, and the first failure is what rejects.
+ */
 async function mapPool<T, R>(
   items: T[],
   limit: number,
@@ -482,12 +553,18 @@ async function mapPool<T, R>(
 ): Promise<R[]> {
   const results: R[] = new Array(items.length);
   let next = 0;
+  let failed = false;
   const workers = Array.from(
     { length: Math.min(limit, items.length) },
     async () => {
-      while (next < items.length) {
+      while (!failed && next < items.length) {
         const i = next++;
-        results[i] = await fn(items[i]);
+        try {
+          results[i] = await fn(items[i]);
+        } catch (e) {
+          failed = true;
+          throw e;
+        }
       }
     },
   );
@@ -511,8 +588,15 @@ async function resolveAddresses(
     let p = privateIps.get(id);
     if (!p) {
       p = api.getPrivateIp(id).catch((e) => {
-        if (isNotFound(e)) return null;
-        throw e;
+        if (!isNotFound(e)) throw e;
+        // The address stays, without what it is attached to.
+        unresolved.push({
+          region,
+          resourceType: "PrivateIp",
+          identifier: id,
+          error: errorText(e),
+        });
+        return null;
       });
       privateIps.set(id, p);
     }
@@ -660,11 +744,28 @@ export const behavior = {
         }
         const signal = context.signal;
         const timeoutSeconds = args.regionTimeoutSeconds ?? 60;
-        const bounded = () => {
+        /**
+         * The API in `region` under its own time limit. `close` also aborts
+         * anything still running, so abandoned work doesn't carry on.
+         */
+        const open = (region: string) => {
           const timeout = AbortSignal.timeout(timeoutSeconds * 1000);
+          const done = new AbortController();
+          const api = oci.api(
+            region,
+            AbortSignal.any([
+              timeout,
+              done.signal,
+              ...(signal ? [signal] : []),
+            ]),
+          );
           return {
+            api,
             timeout,
-            signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+            close: () => {
+              done.abort();
+              api.close();
+            },
           };
         };
 
@@ -679,12 +780,11 @@ export const behavior = {
         let all: { key?: string; name?: string }[];
         let subs: Awaited<ReturnType<OciApi["listRegionSubscriptions"]>>;
         {
-          const b = bounded();
-          const home = oci.api(homeRegion, b.signal);
+          const b = open(homeRegion);
           try {
             [all, subs] = await Promise.all([
-              home.listRegions(),
-              home.listRegionSubscriptions(tenancyId),
+              b.api.listRegions(),
+              b.api.listRegionSubscriptions(tenancyId),
             ]);
           } catch (e) {
             if (signal?.aborted) throw e;
@@ -695,7 +795,7 @@ export const behavior = {
               `Tenancy-level call in ${homeRegion} failed (check the credentials and that ${homeRegion} is reachable): ${why}`,
             );
           } finally {
-            home.close();
+            b.close();
           }
         }
 
@@ -726,6 +826,15 @@ export const behavior = {
           a.name.localeCompare(b.name)
         );
         const tenancyHomeRegion = regions.find((r) => r.home)?.name ?? null;
+        // Every tenancy is subscribed to its home region. An answer without
+        // one would make every region look unused, so don't report it.
+        if (!regions.some((r) => r.home && r.status === "READY")) {
+          throw new Error(
+            `ListRegionSubscriptions returned no ready home region (got ${
+              JSON.stringify(subs)
+            }); refusing to report every region as unsubscribed.`,
+          );
+        }
 
         const skip = new Set(
           (g.skipRegions ?? []).map((r) => r.trim().toLowerCase()).filter(
@@ -750,7 +859,7 @@ export const behavior = {
           },
         );
 
-        // Addresses per successfully probed region.
+        // Addresses per region whose lookups all succeeded.
         const addressesByRegion = new Map<string, PublicAddress[]>();
         const unresolved: Unresolved[] = [];
 
@@ -783,6 +892,8 @@ export const behavior = {
           regions,
           args.concurrency ?? 6,
           async (r) => {
+            // A cancelled run starts no more regions.
+            signal?.throwIfAborted();
             const enabled = r.status === "READY";
             const base = {
               region: r.name,
@@ -801,6 +912,7 @@ export const behavior = {
               publicIps: null as number | null,
               ipv6Addresses: null as number | null,
               error: null as string | null,
+              addressError: null as string | null,
               scannedAt: new Date().toISOString(),
             };
             if (!base.enabled || base.skipped) {
@@ -809,40 +921,17 @@ export const behavior = {
                 lastKnownActive: await lastKnownActive(r.name),
               };
             }
-            const b = bounded();
-            const api = oci.api(r.name, b.signal);
+            // The search decides whether the region is active.
+            let items: SearchItem[];
+            const probe = open(r.name);
             try {
-              const items = (await searchAll(api, PROBE_QUERY)).filter(isLive);
-              const count = (type: string) =>
-                items.filter((i) => i.resourceType.toLowerCase() === type)
-                  .length;
-              const resolved = await resolveAddresses(api, r.name, items);
-              addressesByRegion.set(r.name, resolved.addresses);
-              unresolved.push(...resolved.unresolved);
-              const vcns = count("vcn");
-              const vnics = count("vnic");
-              const publicIps = count("publicip");
-              const active = vcns > 0 || vnics > 0 || publicIps > 0;
-              return {
-                ...base,
-                active,
-                lastKnownActive: active,
-                vcns,
-                vnics,
-                publicVnics: new Set(
-                  resolved.addresses
-                    .filter((a) => a.family === "ipv4" && a.vnicId)
-                    .map((a) => a.vnicId),
-                ).size,
-                publicIps,
-                ipv6Addresses: count("ipv6"),
-              };
+              items = (await searchAll(probe.api, PROBE_QUERY)).filter(isLive);
             } catch (e) {
               // A cancelled run stops here; it must not look like a region error.
               if (signal?.aborted) throw e;
               // A region that is denied or can't be reached shouldn't sink the
               // whole scan; record it and keep going.
-              const error = b.timeout.aborted
+              const error = probe.timeout.aborted
                 ? `Timed out after ${timeoutSeconds}s (regional endpoint unreachable?)`
                 : errorText(e);
               context.logger?.warning("Region {region} failed: {error}", {
@@ -857,7 +946,55 @@ export const behavior = {
                 error,
               };
             } finally {
-              api.close();
+              probe.close();
+            }
+            const count = (type: string) =>
+              items.filter((i) => i.resourceType.toLowerCase() === type).length;
+            const vcns = count("vcn");
+            const vnics = count("vnic");
+            const publicIps = count("publicip");
+            const active = vcns > 0 || vnics > 0 || publicIps > 0;
+            const probed = {
+              ...base,
+              active,
+              lastKnownActive: active,
+              vcns,
+              vnics,
+              publicIps,
+              ipv6Addresses: count("ipv6"),
+            };
+
+            // The address lookups, under their own time limit. Failing them
+            // leaves the region's activity as the search found it.
+            const lookups = open(r.name);
+            try {
+              const resolved = await resolveAddresses(
+                lookups.api,
+                r.name,
+                items,
+              );
+              addressesByRegion.set(r.name, resolved.addresses);
+              unresolved.push(...resolved.unresolved);
+              return {
+                ...probed,
+                publicVnics: new Set(
+                  resolved.addresses
+                    .filter((a) => a.family === "ipv4" && a.vnicId)
+                    .map((a) => a.vnicId),
+                ).size,
+              };
+            } catch (e) {
+              if (signal?.aborted) throw e;
+              const addressError = lookups.timeout.aborted
+                ? `Address lookups timed out after ${timeoutSeconds}s`
+                : errorText(e);
+              context.logger?.warning(
+                "Could not read the addresses in {region}: {error}",
+                { region: r.name, error: addressError },
+              );
+              return { ...probed, addressError };
+            } finally {
+              lookups.close();
             }
           },
         );
@@ -915,6 +1052,9 @@ export const behavior = {
         );
 
         const scannedRegions = [...addressesByRegion.keys()].sort();
+        const addressErrors = results
+          .filter((r) => r.addressError !== null)
+          .map((r) => ({ region: r.region, error: r.addressError as string }));
         const addresses = scannedRegions.flatMap((r) =>
           addressesByRegion.get(r) ?? []
         );
@@ -929,6 +1069,8 @@ export const behavior = {
             tenancyId,
             label: g.label ?? null,
             regions: scannedRegions,
+            erroredRegions: addressErrors,
+            complete: addressErrors.length === 0 && errored.length === 0,
             ipv4Count: addresses.filter((a) => a.family === "ipv4").length,
             ipv6Count: addresses.filter((a) => a.family === "ipv6").length,
             addresses,

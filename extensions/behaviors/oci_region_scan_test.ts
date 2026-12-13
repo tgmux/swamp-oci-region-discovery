@@ -54,6 +54,8 @@ class FakeOci implements Connection {
   api(region: string, signal: AbortSignal): OciApi {
     this.opened.push(region);
     const call = async (method: string, arg: unknown) => {
+      // Like the real connection: nothing starts once the signal has aborted.
+      if (signal.aborted) throw signal.reason;
       this.calls.push({ region, method, arg });
       const handler = this.handlers[`${region}:${method}`] ??
         this.handlers[`*:${method}`];
@@ -391,22 +393,121 @@ Deno.test("a region that never answers times out and is recorded", async () => {
   assertEquals(fake.closed.includes("us-phoenix-1"), true);
 });
 
-Deno.test("a failing address lookup fails the region", async () => {
+Deno.test("a failing address lookup keeps the region's activity, without its addresses", async () => {
   const fake = tenancy({
-    "us-ashburn-1:searchResources": found({
-      resourceType: "PublicIp",
-      identifier: "ocid1.publicip.oc1.iad.x",
-    }),
+    "us-ashburn-1:searchResources": found(
+      { resourceType: "Vnic", identifier: VNIC },
+      { resourceType: "PublicIp", identifier: "ocid1.publicip.oc1.iad.x" },
+    ),
     "us-ashburn-1:getPublicIp": () => {
       throw ociError(429, "TooManyRequests", "slow down");
     },
   });
   const t = setup(fake);
   await t.run();
-  assertStringIncludes(
-    t.written("region-us-ashburn-1")!.error as string,
-    "TooManyRequests",
+  const iad = t.written("region-us-ashburn-1")!;
+  assertEquals(iad.active, true);
+  assertEquals(iad.vnics, 1);
+  assertEquals(iad.publicIps, 1);
+  assertEquals(iad.publicVnics, null);
+  assertEquals(iad.error, null);
+  assertStringIncludes(iad.addressError as string, "TooManyRequests");
+  const summary = t.written("summary")!;
+  assertEquals(summary.activeRegions, ["us-ashburn-1"]);
+  assertEquals(summary.complete, true);
+  const ips = t.written("public-ips")!;
+  assertEquals(ips.regions, ["us-phoenix-1"]);
+  assertEquals(ips.complete, false);
+  assertEquals(
+    (ips.erroredRegions as { region: string }[]).map((e) => e.region),
+    ["us-ashburn-1"],
   );
+});
+
+Deno.test("address lookups that run out of time keep the region active", async () => {
+  const fake = tenancy({
+    "us-ashburn-1:searchResources": found({
+      resourceType: "PublicIp",
+      identifier: "ocid1.publicip.oc1.iad.x",
+    }),
+    "us-ashburn-1:getPublicIp": hang,
+  });
+  const t = setup(fake, { timeoutSeconds: 0.05 });
+  await t.run();
+  const iad = t.written("region-us-ashburn-1")!;
+  assertEquals(iad.active, true);
+  assertStringIncludes(iad.addressError as string, "timed out");
+});
+
+Deno.test("gone addresses are dropped; unreadable IPv6 and private IPs are reported", async () => {
+  const fake = tenancy({
+    "us-ashburn-1:searchResources": found(
+      { resourceType: "PublicIp", identifier: "ocid1.publicip.oc1.iad.dead" },
+      { resourceType: "PublicIp", identifier: "ocid1.publicip.oc1.iad.ok" },
+      { resourceType: "Ipv6", identifier: "ocid1.ipv6.oc1.iad.gone" },
+    ),
+    "us-ashburn-1:getPublicIp": (id) =>
+      id === "ocid1.publicip.oc1.iad.dead"
+        ? { id, ipAddress: "203.0.113.40", lifecycleState: "TERMINATED" }
+        : {
+          id,
+          ipAddress: "203.0.113.41",
+          lifecycleState: "ASSIGNED",
+          assignedEntityType: "PRIVATE_IP",
+          assignedEntityId: "ocid1.privateip.oc1.iad.lb",
+        },
+    "us-ashburn-1:getPrivateIp": () => {
+      throw ociError(404, "NotAuthorizedOrNotFound", "not found");
+    },
+    "us-ashburn-1:getIpv6": () => {
+      throw ociError(404, "NotAuthorizedOrNotFound", "not found");
+    },
+  });
+  const t = setup(fake);
+  await t.run();
+  const ips = t.written("public-ips")!;
+  assertEquals(
+    (ips.addresses as { address: string }[]).map((a) => a.address),
+    ["203.0.113.41"],
+  );
+  assertEquals(
+    (ips.unresolved as { resourceType: string; identifier: string }[]).map((
+      u,
+    ) => [u.resourceType, u.identifier]),
+    [
+      ["Ipv6", "ocid1.ipv6.oc1.iad.gone"],
+      ["PrivateIp", "ocid1.privateip.oc1.iad.lb"],
+    ],
+  );
+  assertEquals(ips.complete, true);
+});
+
+Deno.test("subscriptions without a ready home region are refused", async () => {
+  for (const subs of [[], [{ regionName: "us-ashburn-1", status: "READY" }]]) {
+    const fake = tenancy({
+      "us-ashburn-1:listRegionSubscriptions": () => subs,
+    });
+    const t = setup(fake);
+    await assertRejects(() => t.run(), Error, "no ready home region");
+    assertEquals(t.getWrittenResources(), []);
+  }
+});
+
+Deno.test("cancelling while unsubscribed regions are queued starts no more work", async () => {
+  const controller = new AbortController();
+  const fake = tenancy({
+    "us-ashburn-1:listRegions": () =>
+      ["a", "b", "c", "d", "e", "f", "g", "us-ashburn-1", "us-phoenix-1"]
+        .map((name) => ({ name })),
+    "*:searchResources": (arg, signal) => {
+      controller.abort(new Error("cancelled by user"));
+      return hang(arg, signal);
+    },
+  });
+  const t = setup(fake, { signal: controller.signal });
+  await assertRejects(() => t.run(), Error, "cancelled by user");
+  // Only the region that triggered the abort was searched.
+  assertEquals(fake.callsTo("searchResources").length, 1);
 });
 
 Deno.test("an address that can't be read any more is reported as unresolved", async () => {
@@ -443,7 +544,7 @@ Deno.test("an address that can't be read any more is reported as unresolved", as
   );
   assertEquals(
     (ips.unresolved as { identifier: string }[]).map((u) => u.identifier),
-    ["ocid1.publicip.oc1.iad.gone"],
+    ["ocid1.privateip.oc1.iad.p9", "ocid1.publicip.oc1.iad.gone"],
   );
   assertEquals(t.written("summary")!.complete, true);
 });
