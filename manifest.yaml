@@ -1,0 +1,22 @@
+manifestVersion: 1
+name: "@dodgy-cloud/oci-region-scan"
+version: "2026.12.13.1"
+license: MIT
+description: >-
+  Finds the OCI regions a tenancy actually uses. Lists every region in the
+  realm and the tenancy's subscriptions, and marks a subscribed region active
+  when Resource Search finds VCNs, VNICs or public IPs in it, so per-region
+  inventory workflows can follow the tenancy instead of a hand-kept region
+  list. Records every public IPv4 and IPv6 address along the way.
+repository: https://github.com/tgmux/swamp-oci-region-discovery
+behaviors:
+  - oci_region_scan.ts
+additionalFiles:
+  - README.md
+  - LICENSE
+labels:
+  - oci
+  - oracle-cloud
+  - regions
+  - discovery
+  - inventory
